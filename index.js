@@ -11,17 +11,20 @@
  * and talks to the small same-origin route below.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const name = 'mode-switch';
-export const inject = ['systemPrompt', 'webServer', 'tools'];
+export const inject = ['systemPrompt', 'webServer', 'tools', 'workingDirectory'];
 
 const ROUTE = '/mode-switch';
 const MODES = new Set(['code', 'discuss']);
 const DEFAULT_MODE = 'code';
 const MODE_FILE = path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh'), 'mode-switch.json');
+
+const MAX_SVG_BYTES = 512 * 1024;
+const MAX_SCALE = 2;
 
 /**
  * Tools that can write or change code/files. In Discussion mode they are denied
@@ -72,6 +75,7 @@ function promptText() {
       'Режим взаимодействия пользователя: ОБСУЖДЕНИЕ.',
       'Сейчас писать код запрещено: не создавай и не изменяй файлы, не запускай команды, которые меняют проект, и не выводи готовые блоки кода.',
       'Обсуждай идеи, архитектуру и варианты, задавай уточняющие вопросы, помогай принять решение.',
+      'Визуальные схемы и PNG-мокапы разрешены через инструмент render_diagram: он создаёт только картинку в .dsh/generated и не меняет код проекта. После генерации покажи результат через read_image.',
       'Если пользователь просит написать код, напомни переключить режим на «Код» кнопкой в панели ввода.',
       'Не переключай режим самостоятельно — это делает только пользователь.',
     ].join('\n');
@@ -83,8 +87,42 @@ function promptText() {
   ].join('\n');
 }
 
-function sendJson(response, status, body) {
-  response.writeHead(status, {
+/** Reject SVG features that can execute code or reach the network. */
+function sanitizeSvg(input) {
+  if (input.length > MAX_SVG_BYTES) {
+    throw new Error(`SVG is too large (${input.length} bytes; limit ${MAX_SVG_BYTES})`);
+  }
+  if (!/<svg[\s>]/i.test(input)) {
+    throw new Error('svg must contain a root <svg> element');
+  }
+  const forbidden = [
+    [/<script[\s>]/i, '<script>'],
+    [/<foreignObject[\s>]/i, '<foreignObject>'],
+    [/<(?:iframe|object|embed)[\s>]/i, 'iframe/object/embed'],
+    [/\son[a-z]+\s*=/i, 'event handler attributes'],
+    [/javascript:/i, 'javascript: URLs'],
+    [/<!DOCTYPE/i, '<!DOCTYPE>'],
+    [/@import/i, '@import'],
+    [/(?:href|xlink:href)\s*=\s*["']\s*(?!#)/i, 'external or data URLs'],
+    [/\burl\(\s*(?!#)/i, 'external CSS URLs'],
+  ];
+  for (const [pattern, label] of forbidden) {
+    if (pattern.test(input)) throw new Error(`SVG contains forbidden ${label}`);
+  }
+  return input;
+}
+
+function safeBaseName(input) {
+  const fallback = `diagram-${new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14)}`;
+  if (typeof input !== 'string') return fallback;
+  const cleaned = input.trim().replace(/\.png$/i, '')
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 80);
+  return cleaned === '' ? fallback : cleaned;
+}
+
+function sendJson(response, status, body) {  response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
   });
@@ -179,4 +217,106 @@ export function apply(ctx) {
       + 'Переключите режим на «Код» кнопкой в панели ввода, если нужно писать код.';
   });
   ctx.effect(() => disposeGuard, 'mode-switch: discussion tool guard');
+
+  const disposeRender = ctx.tools.register({
+    name: 'render_diagram',
+    description: 'Render a complete SVG mockup or diagram into a PNG file in the session workspace. '
+      + 'Use it for UI mockups, diagrams, and visual explanations — including in Discussion mode, '
+      + 'where this is the only writing tool allowed. Provide a full SVG document with width, height, '
+      + 'and viewBox; use system fonts (Segoe UI, sans-serif) and embedded shapes only. '
+      + 'No scripts, external images, links, or event handlers are accepted. '
+      + 'The PNG is written to <workspace>/.dsh/generated/ and can be shown with read_image.',
+    parameters: {
+      type: 'object',
+      properties: {
+        svg: {
+          type: 'string',
+          description: 'Complete SVG document as a string, including width/height/viewBox and a background if needed.',
+        },
+        name: {
+          type: 'string',
+          description: 'Optional output base name (letters, digits, dot, dash, underscore); .png is added automatically.',
+        },
+        scale: {
+          type: 'number',
+          description: `Optional raster scale from 1 to ${MAX_SCALE}; 1 keeps the SVG dimensions.`,
+        },
+      },
+      required: ['svg'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative path to the PNG.' },
+          absolutePath: { type: 'string' },
+          width: { type: 'integer' },
+          height: { type: 'integer' },
+          bytes: { type: 'integer' },
+        },
+        required: ['path', 'absolutePath', 'width', 'height', 'bytes'],
+        additionalProperties: false,
+      },
+      render(args, value) {
+        const info = value !== null && typeof value === 'object' ? value : {};
+        const size = typeof info.width === 'number' && typeof info.height === 'number'
+          ? `${info.width}×${info.height}`
+          : 'unknown size';
+        return [{
+          type: 'text',
+          text: `PNG saved: ${String(info.path ?? '?')} (${size}, ${String(info.bytes ?? '?')} bytes)`,
+        }];
+      },
+    },
+    timeoutMs: 20000,
+    async execute(args, exec) {
+      const input = args !== null && typeof args === 'object' ? args : null;
+      if (input === null || typeof input.svg !== 'string') {
+        throw new Error('svg must be a non-empty string');
+      }
+      const svg = sanitizeSvg(input.svg);
+      const rawScale = Number(input.scale);
+      const scale = Number.isFinite(rawScale)
+        ? Math.min(MAX_SCALE, Math.max(1, rawScale))
+        : 1;
+
+      const { Resvg } = await import('@resvg/resvg-js');
+      const renderer = new Resvg(svg, {
+        fitTo: scale === 1 ? { mode: 'original' } : { mode: 'zoom', value: scale },
+        font: { loadSystemFonts: true, defaultFontFamily: 'Segoe UI' },
+        background: 'transparent',
+      });
+      const image = renderer.render();
+      const png = image.asPng();
+
+      let baseDir;
+      try {
+        baseDir = exec.agent !== undefined
+          ? await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+          : ctx.workingDirectory.defaultDirectory;
+      } catch {
+        baseDir = ctx.workingDirectory.defaultDirectory;
+      }
+      const dir = path.join(baseDir, '.dsh', 'generated');
+      mkdirSync(dir, { recursive: true });
+
+      const base = safeBaseName(input.name);
+      let file = path.join(dir, `${base}.png`);
+      for (let counter = 2; existsSync(file); counter += 1) {
+        file = path.join(dir, `${base}-${counter}.png`);
+      }
+      writeFileSync(file, png);
+
+      const relative = path.relative(baseDir, file).split(path.sep).join('/');
+      return {
+        path: relative,
+        absolutePath: file,
+        width: image.width,
+        height: image.height,
+        bytes: png.length,
+      };
+    },
+  });
+  ctx.effect(() => disposeRender, 'mode-switch: render_diagram tool');
 }

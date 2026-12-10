@@ -19,6 +19,10 @@ reloads and app restarts.
     `terminal`, `run_code`, `notebook_edit`, `subagent`, `workflow`,
     `computer_use`, and `plugin_manager` before execution.
   - Reading, searching, and web tools remain available.
+  - **Visuals are allowed**: the `render_diagram` tool renders SVG mockups and
+    diagrams into PNG files under `<workspace>/.dsh/generated/` without touching
+    project code. Scripts, external URLs, event handlers, and `foreignObject` are
+    rejected before rasterization.
 
 If you ask for code while Discussion is active, the agent should remind you to
 switch to Code first.
