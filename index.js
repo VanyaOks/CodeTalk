@@ -1,14 +1,14 @@
 /**
  * Host half of the interaction-mode bundle.
  *
- * Two modes, one for the whole profile:
+ * Two modes, chosen per chat/session:
  *   code    — writing and changing code is allowed;
  *   discuss — only discussion, no code writing.
  *
- * The mode is persisted next to the DSH home so it survives restarts and applies
- * to every session, and a dynamic system-prompt section tells the model which
- * mode is active on every request. The browser half owns the two icon buttons
- * and talks to the small same-origin route below.
+ * The choice is persisted per session id next to the DSH home so it survives
+ * restarts, and a per-agent system-prompt section tells the model which mode is
+ * active for that chat on every request. The browser half owns the two icon
+ * buttons and talks to the small same-origin route below.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const name = 'mode-switch';
-export const inject = ['systemPrompt', 'webServer', 'tools', 'workingDirectory'];
+export const inject = ['systemPrompt', 'webServer', 'tools', 'workingDirectory', 'agents'];
 
 const ROUTE = '/mode-switch';
 const MODES = new Set(['code', 'discuss']);
@@ -25,6 +25,16 @@ const MODE_FILE = path.join(process.env.DSH_HOME ?? path.join(os.homedir(), '.ds
 
 const MAX_SVG_BYTES = 512 * 1024;
 const MAX_SCALE = 2;
+
+/**
+ * Always-on prompt rule: visual requests should produce a real PNG, not ASCII
+ * art. Kept separate from the mode section so it applies in Code and Discussion.
+ */
+const VISUAL_RULE = [
+  'Визуальные материалы: если пользователь просит схему, макет, экран, интерфейс, диаграмму, план или «как это будет выглядеть», всегда создавай PNG через инструмент render_diagram и показывай его через read_image.',
+  'Не рисуй такие вещи ASCII/Unicode-рамками и символами, если пользователь явно не попросил именно текстовую схему.',
+  'Если render_diagram недоступен или завершился ошибкой, скажи об этом прямо и предложи вариант; не заменяй PNG самодельной ASCII-графикой без согласия пользователя.',
+].join('\n');
 
 /**
  * Tools that can write or change code/files. In Discussion mode they are denied
@@ -45,37 +55,52 @@ const MUTATING_TOOLS = new Set([
   'plugin_manager',
 ]);
 
-const state = { mode: DEFAULT_MODE };
+const state = { modes: new Map() };
 
-/** Read the persisted mode; a missing or broken file keeps the default. */
-function loadMode() {
+function modeFor(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return DEFAULT_MODE;
+  return state.modes.get(sessionId) ?? DEFAULT_MODE;
+}
+
+function setModeFor(sessionId, mode) {
+  state.modes.set(sessionId, mode);
+}
+
+/** Read persisted per-session modes; missing or broken entries keep the default. */
+function loadModes() {
   try {
     const parsed = JSON.parse(readFileSync(MODE_FILE, 'utf8'));
-    if (parsed !== null && typeof parsed === 'object' && MODES.has(parsed.mode)) {
-      state.mode = parsed.mode;
+    if (parsed === null || typeof parsed !== 'object' || parsed.modes === null
+      || typeof parsed.modes !== 'object') {
+      return;
+    }
+    for (const [sessionId, mode] of Object.entries(parsed.modes)) {
+      if (typeof sessionId === 'string' && sessionId !== '' && MODES.has(mode)) {
+        state.modes.set(sessionId, mode);
+      }
     }
   } catch {
-    // First run or unreadable file: keep the default.
+    // First run or unreadable file: every chat uses the default.
   }
 }
 
-function saveMode() {
+function saveModes() {
   try {
     mkdirSync(path.dirname(MODE_FILE), { recursive: true });
-    writeFileSync(MODE_FILE, JSON.stringify({ mode: state.mode }), 'utf8');
+    writeFileSync(MODE_FILE, JSON.stringify({ modes: Object.fromEntries(state.modes) }), 'utf8');
   } catch {
-    // Persistence is best effort; the in-process mode still applies.
+    // Persistence is best effort; the in-process modes still apply.
   }
 }
 
 /** The instruction the model reads on every assembly. */
-function promptText() {
-  if (state.mode === 'discuss') {
+function promptText(mode) {
+  if (mode === 'discuss') {
     return [
       'Режим взаимодействия пользователя: ОБСУЖДЕНИЕ.',
       'Сейчас писать код запрещено: не создавай и не изменяй файлы проекта (кроме PNG через render_diagram), не запускай команды, которые меняют проект, и не выводи готовые блоки кода.',
       'Обсуждай идеи, архитектуру и варианты, задавай уточняющие вопросы, помогай принять решение.',
-      'Визуальные схемы и PNG-мокапы разрешены через инструмент render_diagram: он создаёт только картинку в .dsh/generated и не меняет код проекта. После генерации покажи результат через read_image.',
+      'Визуальные схемы и PNG-мокапы разрешены через инструмент render_diagram: он создаёт только картинку в .dsh/generated и не меняет код проекта. После генерации покажи результат через read_image. Не рисуй схемы символами.',
       'Если пользователь просит написать код, напомни переключить режим на «Код» кнопкой в панели ввода.',
       'Не переключай режим самостоятельно — это делает только пользователь.',
     ].join('\n');
@@ -83,6 +108,7 @@ function promptText() {
   return [
     'Режим взаимодействия пользователя: КОД.',
     'Можно писать код и изменять файлы, если это требуется запросом.',
+    'Для схем, макетов и диаграмм используй render_diagram и показывай PNG через read_image, а не ASCII-графику.',
     'Режим держится до переключения пользователем; не переключай его самостоятельно.',
   ].join('\n');
 }
@@ -154,8 +180,14 @@ function readJsonBody(request) {
 }
 
 async function handleMode(request, response) {
+  const requestUrl = new URL(request.url ?? ROUTE, 'http://localhost');
   if (request.method === 'GET') {
-    sendJson(response, 200, { mode: state.mode });
+    const sessionId = requestUrl.searchParams.get('sessionId');
+    if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 256) {
+      sendJson(response, 400, { error: 'sessionId query parameter is required' });
+      return;
+    }
+    sendJson(response, 200, { sessionId, mode: modeFor(sessionId) });
     return;
   }
   if (request.method !== 'POST') {
@@ -183,25 +215,64 @@ async function handleMode(request, response) {
     sendJson(response, 400, { error: error instanceof Error ? error.message : 'invalid request' });
     return;
   }
-  if (body === null || typeof body !== 'object' || !MODES.has(body.mode)) {
-    sendJson(response, 400, { error: 'mode must be "code" or "discuss"' });
+  if (body === null || typeof body !== 'object'
+    || typeof body.sessionId !== 'string' || body.sessionId === '' || body.sessionId.length > 256
+    || !MODES.has(body.mode)) {
+    sendJson(response, 400, { error: 'sessionId and mode ("code" or "discuss") are required' });
     return;
   }
-  state.mode = body.mode;
-  saveMode();
-  sendJson(response, 200, { mode: state.mode });
+  setModeFor(body.sessionId, body.mode);
+  saveModes();
+  sendJson(response, 200, { sessionId: body.sessionId, mode: modeFor(body.sessionId) });
 }
 
 export function apply(ctx) {
-  loadMode();
+  loadModes();
 
-  const disposePrompt = ctx.systemPrompt.section({
-    name: 'deployment:mode-switch',
-    order: 10160,
-    interpolate: false,
-    text: () => promptText(),
+  const perAgentDisposers = new Map();
+  const attachAgent = (agent) => {
+    if (agent === undefined || perAgentDisposers.has(agent.id)) return;
+    const agentCtx = agent.ctx;
+    if (agentCtx === undefined || agentCtx.systemPrompt === undefined) return;
+    const dispose = agentCtx.effect(() => {
+      const disposeSection = agentCtx.systemPrompt.section({
+        name: 'deployment:mode-switch',
+        order: 10160,
+        interpolate: false,
+        text: () => promptText(modeFor(agent.id)),
+      });
+      return () => {
+        disposeSection();
+        perAgentDisposers.delete(agent.id);
+      };
+    }, 'mode-switch: session interaction-mode prompt');
+    perAgentDisposers.set(agent.id, dispose);
+  };
+  const disposeAgentListener = ctx.on('agent/created', ({ agent }) => {
+    attachAgent(agent);
   });
-  ctx.effect(() => disposePrompt, 'mode-switch: interaction-mode prompt');
+  for (const agent of ctx.agents.list()) {
+    attachAgent(agent);
+  }
+  ctx.effect(() => () => {
+    if (typeof disposeAgentListener === 'function') disposeAgentListener();
+    for (const dispose of perAgentDisposers.values()) {
+      try {
+        dispose();
+      } catch {
+        // Each remaining disposer still runs.
+      }
+    }
+    perAgentDisposers.clear();
+  }, 'mode-switch: session prompt listener');
+
+  const disposeVisualRule = ctx.systemPrompt.section({
+    name: 'deployment:code-talk-visuals',
+    order: 10161,
+    interpolate: false,
+    text: VISUAL_RULE,
+  });
+  ctx.effect(() => disposeVisualRule, 'mode-switch: PNG-over-ASCII prompt');
 
   const disposeRoute = ctx.webServer.register({
     kind: 'exact',
@@ -211,18 +282,20 @@ export function apply(ctx) {
   ctx.effect(() => disposeRoute, 'mode-switch: mode route');
 
   const disposeGuard = ctx.tools.guard((execution) => {
-    if (state.mode !== 'discuss') return undefined;
+    if (modeFor(execution.agent?.id) !== 'discuss') return undefined;
     if (!MUTATING_TOOLS.has(execution.name)) return undefined;
-    return `Режим обсуждения: инструмент «${execution.name}» недоступен. `
+    return `Режим обсуждения: инструмент «${execution.name}» недоступен в этом чате. `
       + 'Переключите режим на «Код» кнопкой в панели ввода, если нужно писать код.';
   });
-  ctx.effect(() => disposeGuard, 'mode-switch: discussion tool guard');
+  ctx.effect(() => disposeGuard, 'mode-switch: per-session discussion tool guard');
 
   const disposeRender = ctx.tools.register({
     name: 'render_diagram',
     description: 'Render a complete SVG mockup or diagram into a PNG file in the session workspace. '
       + 'Use it for UI mockups, diagrams, and visual explanations — including in Discussion mode, '
-      + 'where this is the only writing tool allowed. Provide a full SVG document with width, height, '
+      + 'where this is the only writing tool allowed. Prefer this over ASCII/Unicode diagrams whenever '
+      + 'the user wants to see a layout, screen, or diagram. '
+      + 'Provide a full SVG document with width, height, '
       + 'and viewBox; use system fonts (Segoe UI, sans-serif) and embedded shapes only. '
       + 'No scripts, external images, links, or event handlers are accepted. '
       + 'The PNG is written to <workspace>/.dsh/generated/ and can be shown with read_image.',

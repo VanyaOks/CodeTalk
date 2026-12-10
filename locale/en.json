@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "CodeTalk",
-    "description": "CodeTalk: two composer buttons switch a profile-wide Code or Discussion mode that the agent follows for every request until it is changed; no code is written in Discussion mode.",
+    "description": "CodeTalk: two composer buttons switch this chat's Code or Discussion mode. Each conversation remembers its own choice until it is changed; Discussion mode forbids code writing but still allows PNG mockups via render_diagram.",
     "detail": "README.md"
   }
 }

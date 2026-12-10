@@ -1,9 +1,9 @@
 {
   "name": "dsh-mode-switch",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
-  "description": "CodeTalk — interaction-mode switch for DSH with a safe SVG→PNG render_diagram tool that also works in Discussion mode: two icon buttons set a profile-wide Code or Discussion mode until switched.",
+  "description": "CodeTalk — per-chat interaction-mode switch for DSH with a safe SVG→PNG render_diagram tool that also works in Discussion mode: two icon buttons set this chat's Code or Discussion mode until switched.",
   "license": "MIT",
   "repository": {
     "type": "git",

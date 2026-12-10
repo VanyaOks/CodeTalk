@@ -2,8 +2,8 @@
  * Browser half of the interaction-mode bundle.
  *
  * Adds two icon-only buttons to the composer tool row: Code and Discussion.
- * The active mode is stored by the Host half (one mode for the whole profile)
- * and read on every model assembly, so it keeps working until the user flips it.
+ * The active mode is stored by the Host half per session (chat), so switching
+ * conversations keeps each chat's own choice.
  */
 
 window.__ModuleLoader__.load({
@@ -76,13 +76,19 @@ window.__ModuleLoader__.load({
 
     function ModeSwitch(props) {
       const t = props.__t;
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
       const [mode, setMode] = React.useState(null);
 
       React.useEffect(() => {
+        if (sessionId === '') {
+          setMode(null);
+          return undefined;
+        }
         let alive = true;
+        setMode(null);
         const load = async () => {
           try {
-            const response = await fetch(ROUTE, { cache: 'no-store' });
+            const response = await fetch(`${ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, { cache: 'no-store' });
             const payload = await response.json();
             if (alive && payload !== null && typeof payload === 'object'
               && (payload.mode === 'code' || payload.mode === 'discuss')) {
@@ -98,17 +104,17 @@ window.__ModuleLoader__.load({
           alive = false;
           clearInterval(timer);
         };
-      }, []);
+      }, [sessionId]);
 
       const choose = async (next) => {
-        if (next === mode) return;
+        if (next === mode || sessionId === '') return;
         const previous = mode;
         setMode(next);
         try {
           const response = await fetch(ROUTE, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ mode: next }),
+            body: JSON.stringify({ sessionId, mode: next }),
           });
           const payload = await response.json();
           if (!response.ok) throw new Error(payload?.error ?? `HTTP ${response.status}`);
@@ -136,7 +142,8 @@ window.__ModuleLoader__.load({
         'aria-label': t('groupLabel'),
       },
       button('code', t('codeModeTitle'), h(CodeIcon)),
-      button('discuss', t('discussModeTitle'), h(DiscussionIcon)));    }
+      button('discuss', t('discussModeTitle'), h(DiscussionIcon)));
+    }
 
     const withText = (Component) => {
       const Wrapped = (props) => h(Component, { ...props, __t: t });

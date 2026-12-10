@@ -6,9 +6,9 @@ Two icon-only buttons in the composer tool row switch how the agent should work:
 - **Discussion** — reasoning and conversation only: no code writing, no file
   changes, no shell commands that mutate the project.
 
-The mode is **profile-wide** and stays active for every following request until
-you click the other button. It is not a per-message toggle, and it survives page
-reloads and app restarts.
+The mode is **per chat/session**: each conversation remembers its own choice and
+stays in that mode for every following request until you click the other button.
+Switching to another chat does not change the mode of this one.
 
 ## What happens in each mode
 
@@ -24,13 +24,18 @@ reloads and app restarts.
     project code. Scripts, external URLs, event handlers, and `foreignObject` are
     rejected before rasterization.
 
+The plugin also tells the model to **prefer a real PNG over ASCII/Unicode
+diagrams** for layouts, screens, and mockups — in both modes. ASCII art is only
+used when the user explicitly asks for it or `render_diagram` is unavailable.
+
 If you ask for code while Discussion is active, the agent should remind you to
 switch to Code first.
 
 ## Storage
 
-The mode is stored in `~/.dsh/mode-switch.json` (or under `DSH_HOME`) and read on
-every model assembly, so all sessions share the same state.
+The mode is stored per session id in `~/.dsh/mode-switch.json` (or under
+`DSH_HOME`) and read when that chat's prompt is assembled, so a reload or restart
+keeps each conversation's own mode.
 
 ## UI
 
