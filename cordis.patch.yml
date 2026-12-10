@@ -1,0 +1,4 @@
+# One Host row whose bare package name also owns the browser half.
+- insert:
+    - id: mode-switch
+      name: 'dsh-mode-switch'

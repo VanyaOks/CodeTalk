@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CodeTalk",
+    "description": "CodeTalk: two composer buttons switch a profile-wide Code or Discussion mode that the agent follows for every request until it is changed; no code is written in Discussion mode.",
+    "detail": "README.md"
+  }
+}
